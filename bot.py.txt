@@ -1,0 +1,441 @@
+﻿import os
+import random
+import sqlite3
+from datetime import datetime, timedelta
+from flask import Flask
+from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
+from telegram.ext import Application, CommandHandler, CallbackQueryHandler, ContextTypes
+
+TOKEN = os.environ.get('TELEGRAM_TOKEN')
+ADMIN_ID = int(os.environ.get('ADMIN_ID', 0))
+TON_WALLET = os.environ.get('TON_WALLET', "EQDxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx")
+
+# ========== БАЗА ДАННЫХ ==========
+conn = sqlite3.connect('miller_hell.db', check_same_thread=False)
+c = conn.cursor()
+
+c.execute('''CREATE TABLE IF NOT EXISTS users
+             (user_id INTEGER PRIMARY KEY,
+              prestige INTEGER DEFAULT 0,
+              tap_power INTEGER DEFAULT 1,
+              last_active TIMESTAMP,
+              protection_until TIMESTAMP,
+              soul_bound INTEGER DEFAULT 0,
+              suicide_count INTEGER DEFAULT 0,
+              rebirth_count INTEGER DEFAULT 0)''')
+
+c.execute('''CREATE TABLE IF NOT EXISTS trials
+             (id INTEGER PRIMARY KEY AUTOINCREMENT,
+              accused_id INTEGER,
+              accuser_id INTEGER,
+              reason TEXT,
+              votes_for INTEGER DEFAULT 0,
+              votes_against INTEGER DEFAULT 0,
+              voters TEXT DEFAULT '',
+              end_time TIMESTAMP,
+              status TEXT DEFAULT 'active')''')
+
+c.execute('''CREATE TABLE IF NOT EXISTS whispers
+             (id INTEGER PRIMARY KEY AUTOINCREMENT,
+              from_user INTEGER,
+              to_user INTEGER,
+              message TEXT,
+              date TEXT)''')
+
+c.execute('''CREATE TABLE IF NOT EXISTS soul_bind
+             (user_id INTEGER PRIMARY KEY,
+              bind_date TIMESTAMP,
+              suicide_count INTEGER DEFAULT 0,
+              rebirth_count INTEGER DEFAULT 0)''')
+
+conn.commit()
+
+# ========== СТАТУСЫ И ТИТУЛЫ ==========
+STATUSES = [
+    (0, 0, "🧫 Биомасса", 0.3, "Ты даже не человек. Ты расходный материал."),
+    (1, 5, "💩 Отброс", 0.5, "Общество отвергло тебя."),
+    (6, 20, "🪱 Нищий", 0.7, "Ты просишь милостыню у Абсолюта."),
+    (21, 50, "🐑 Обыватель", 0.9, "Ты — серая масса."),
+    (51, 100, "🐺 Мещанин", 1.1, "Ты не бедный, но и не богатый."),
+    (101, 250, "⚔️ Дворянин", 1.3, "Тебя заметили. Но не уважают."),
+    (251, 500, "🧙 Аристократ", 1.5, "У тебя есть власть. Но не над всеми."),
+    (501, 1000, "🛡️ Магистр", 1.7, "Твои приказы выполняют."),
+    (1001, 2500, "🐉 Император", 2.0, "Ты правишь. Но не абсолютно."),
+    (2501, 5000, "⚜️ Повелитель", 2.3, "Твоя воля — закон."),
+    (5001, float('inf'), "👑 Абсолют", 3.0, "ТЫ БОГ. ОСТАЛЬНЫЕ — ТВОИ ТЕНИ.")
+]
+
+# ========== БРЕНДЫ ДЛЯ ЗАЩИТЫ ОТ РЕКЛАМЫ ==========
+PROTECTED_BRANDS = [
+    "burger", "mcdonalds", "kfc", "telegram", "whatsapp", "google", "apple", "microsoft",
+    "samsung", "xiaomi", "huawei", "nike", "adidas", "puma", "rebook", "loreal", "gillette",
+    "coca-cola", "pepsi", "fanta", "sprite", "7up", "drpepper", "redbull", "monster", "burn",
+    "lukoil", "gazprom", "rosneft", "sberbank", "vtb", "tinkoff", "yandex", "mailru", "vk",
+    "facebook", "instagram", "twitter", "tiktok", "snapchat", "netflix", "disney", "sony"
+]
+
+# ========== ВСПОМОГАТЕЛЬНЫЕ ФУНКЦИИ ==========
+def get_user(user_id):
+    c.execute("SELECT prestige, tap_power, last_active, protection_until, soul_bound, suicide_count, rebirth_count FROM users WHERE user_id = ?", (user_id,))
+    row = c.fetchone()
+    if not row:
+        now = datetime.now().isoformat()
+        c.execute("INSERT INTO users (user_id, last_active) VALUES (?, ?)", (user_id, now))
+        conn.commit()
+        return {"prestige": 0, "tap_power": 1, "last_active": now, "protection_until": None, "soul_bound": 0, "suicide_count": 0, "rebirth_count": 0}
+    return {"prestige": row[0], "tap_power": row[1], "last_active": row[2], "protection_until": row[3], "soul_bound": row[4], "suicide_count": row[5], "rebirth_count": row[6]}
+
+def update_user(user_id, field, value):
+    c.execute(f"UPDATE users SET {field} = ? WHERE user_id = ?", (value, user_id))
+    conn.commit()
+
+def get_status(prestige):
+    for low, high, name, mult, desc in STATUSES:
+        if low <= prestige <= high:
+            return name, mult, desc
+    return "🧫 Биомасса", 0.3, "Ты даже не человек."
+
+def get_quote():
+    quotes = [
+        "🔥 Твой успех начинается здесь — Millionerov group.",
+        "💎 MILLER — твой билет в Telegram-элиту.",
+        "🚀 Пока другие спят, MILLER строит твой успех.",
+        "⚡ Один шаг отделяет тебя от успеха.",
+        "👑 MILLER: твоя репутация — наша работа."
+    ]
+    return random.choice(quotes)
+
+# ========== ОСНОВНЫЕ КОМАНДЫ ==========
+async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user_id = update.effective_user.id
+    user = get_user(user_id)
+    
+    # Проверка на паразита
+    last_act = datetime.fromisoformat(user['last_active'])
+    if datetime.now() - last_act > timedelta(days=3):
+        status_name = "🦠 Паразит"
+        mult = 0.2
+        desc = "Ты не заходил 3 дня. Твои ресурсы грабят."
+    else:
+        status_name, mult, desc = get_status(user['prestige'])
+    
+    # Получаем соседей
+    c.execute("SELECT user_id, prestige FROM users WHERE prestige > ? ORDER BY prestige LIMIT 1", (user['prestige'],))
+    above = c.fetchone()
+    c.execute("SELECT user_id, prestige FROM users WHERE prestige < ? ORDER BY prestige DESC LIMIT 1", (user['prestige'],))
+    below = c.fetchone()
+    
+    text = (f"👑 *ЦИРК MILLER* 👑\n\n"
+            f"📜 Статус: {status_name}\n"
+            f"⚔️ Сила: x{mult}\n"
+            f"💀 Престиж: {user['prestige']}\n"
+            f"👊 Сила тапа: {user['tap_power']}\n"
+            f"💀 Суицидов: {user['suicide_count']}\n\n"
+            f"🔻 ВЫШЕ: {above[0] if above else 'БОГ'}\n"
+            f"🔺 НИЖЕ: {below[0] if below else 'НИЧТО'}\n\n"
+            f"*{desc}*\n\n"
+            f"👇 *ТВОЙ ХОД*")
+    
+    keyboard = [
+        [InlineKeyboardButton(f"👊 ТАПНУТЬ (+{user['tap_power']})", callback_data="tap")],
+        [InlineKeyboardButton(f"⚔️ АТАКА НА ВЫСШЕГО", callback_data="attack_up")],
+        [InlineKeyboardButton(f"🔪 УНИЗИТЬ НИЗШЕГО", callback_data="attack_down")],
+        [InlineKeyboardButton("🛡️ ЗАЩИТА (1000)", callback_data="buy_protection")],
+        [InlineKeyboardButton("🗣️ АНОНИМНЫЙ ШЕПОТ", callback_data="whisper_menu")],
+        [InlineKeyboardButton("⚖️ СУД ЛИНЧА", callback_data="court_menu")],
+        [InlineKeyboardButton("💀 КЛУБ САМОУБИЙЦ", callback_data="suicide_club")],
+        [InlineKeyboardButton("🏆 ТОП 10", callback_data="top")],
+        [InlineKeyboardButton("😡 ПУБЛИЧНЫЙ ПОЗОР", callback_data="roast_menu")]
+    ]
+    await update.message.reply_text(text, reply_markup=InlineKeyboardMarkup(keyboard), parse_mode='Markdown')
+    update_user(user_id, 'last_active', datetime.now().isoformat())
+
+async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+    user_id = query.from_user.id
+    user = get_user(user_id)
+    data = query.data
+    
+    # Проверка на паразита
+    last_act = datetime.fromisoformat(user['last_active'])
+    if datetime.now() - last_act > timedelta(days=3):
+        await query.edit_message_text("❌ ТЫ ПАРАЗИТ. ТВОЙ ГОЛОС НИЧЕГО НЕ ЗНАЧИТ.")
+        return
+    
+    # ===== ТАП =====
+    if data == "tap":
+        status_name, mult, _ = get_status(user['prestige'])
+        earned = int(user['tap_power'] * mult)
+        new_prestige = user['prestige'] + earned
+        update_user(user_id, 'prestige', new_prestige)
+        update_user(user_id, 'last_active', datetime.now().isoformat())
+        await query.edit_message_text(f"✅ +{earned} престижа!\n💀 Всего: {new_prestige}\n\n{get_quote()}")
+    
+    # ===== АТАКА НА ВЫСШЕГО =====
+    elif data == "attack_up":
+        if user['prestige'] < 100:
+            await query.edit_message_text("❌ У тебя меньше 100 престижа. Высшие не замечают тебя.")
+            return
+        
+        status_name, mult, _ = get_status(user['prestige'])
+        c.execute("SELECT user_id, prestige FROM users WHERE prestige > ? ORDER BY prestige LIMIT 1", (user['prestige'],))
+        target = c.fetchone()
+        if not target:
+            await query.edit_message_text("👑 Ты Абсолют. Тебе некого атаковать.")
+            return
+        
+        target_id, target_prestige = target
+        damage = int(50 * mult)
+        new_user_prestige = user['prestige'] - damage
+        new_target_prestige = max(0, target_prestige - damage)
+        update_user(user_id, 'prestige', new_user_prestige)
+        update_user(target_id, 'prestige', new_target_prestige)
+        
+        await context.bot.send_message(chat_id=target_id, text=f"⚠️ {user_id} АТАКОВАЛ ТЕБЯ! Ты потерял {damage} престижа.")
+        
+        text = (f"⚔️ Ты атаковал {target_id} и отнял {damage} престижа!\n"
+                f"💀 Твой престиж: {new_user_prestige}\n"
+                f"💀 Престиж {target_id}: {new_target_prestige}")
+        await query.edit_message_text(text)
+    
+    # ===== УНИЖЕНИЕ НИЗШЕГО =====
+    elif data == "attack_down":
+        if user['prestige'] < 200:
+            await query.edit_message_text("❌ У тебя мало престижа. Ты сам почти низший.")
+            return
+        
+        c.execute("SELECT user_id, prestige FROM users WHERE prestige < ? AND prestige > 0 ORDER BY RANDOM() LIMIT 1", (user['prestige'],))
+        victim = c.fetchone()
+        if not victim:
+            await query.edit_message_text("👎 Нет низших. Ты на дне.")
+            return
+        
+        victim_id, victim_prestige = victim
+        stolen = min(50, int(victim_prestige * 0.2))
+        new_user_prestige = user['prestige'] + stolen
+        new_victim_prestige = victim_prestige - stolen
+        update_user(user_id, 'prestige', new_user_prestige)
+        update_user(victim_id, 'prestige', new_victim_prestige)
+        
+        await context.bot.send_message(chat_id=victim_id, text=f"💀 ТЕБЯ УНИЗИЛ {user_id}! Ты потерял {stolen} престижа.")
+        
+        text = (f"🔪 Ты унизил {victim_id} и отнял {stolen} престижа!\n"
+                f"💀 Твой престиж: {new_user_prestige}")
+        await query.edit_message_text(text)
+    
+    # ===== ЗАЩИТА =====
+    elif data == "buy_protection":
+        if user['prestige'] < 1000:
+            await query.edit_message_text("❌ Нужно 1000 престижа. Иди работай, червь.")
+            return
+        
+        update_user(user_id, 'prestige', user['prestige'] - 1000)
+        until = (datetime.now() + timedelta(days=1)).isoformat()
+        update_user(user_id, 'protection_until', until)
+        await query.edit_message_text("🛡️ Ты купил защиту на 24 часа. Высшие не тронут тебя.")
+    
+    # ===== ШЕПОТ =====
+    elif data == "whisper_menu":
+        await query.edit_message_text("📜 *ПРАВИЛА ЭТИКИ*\n\nMILLER не модерирует сообщения.\nТы несёшь ответственность за свои слова.\n\n✍️ /whisper @username ТЕКСТ", parse_mode='Markdown')
+    
+    # ===== СУД ЛИНЧА =====
+    elif data == "court_menu":
+        c.execute("SELECT id, accused_id, reason, votes_for, end_time FROM trials WHERE status = 'active'")
+        active = c.fetchall()
+        text = "⚖️ *АКТИВНЫЕ СУДЫ* ⚖️\n\n"
+        for trial_id, accused, reason, votes_for, end_time in active:
+            time_left = (datetime.fromisoformat(end_time) - datetime.now()).seconds // 3600
+            text += f"🔹 Обвиняемый: `{accused}`\n📜 {reason[:50]}\n👎 За: {votes_for}/10 | ⏳ {time_left} ч.\n\n"
+        if not active:
+            text += "Нет активных судов.\n"
+        text += "\n/trial @username ПРИЧИНА — начать суд\n/vote — голосовать"
+        await query.edit_message_text(text, parse_mode='Markdown')
+    
+    # ===== КЛУБ САМОУБИЙЦ =====
+    elif data == "suicide_club":
+        c.execute("SELECT bind_date FROM soul_bind WHERE user_id = ?", (user_id,))
+        bind = c.fetchone()
+        
+        if not bind:
+            text = ("💀 *КЛУБ САМОУБИЙЦ* 💀\n\n"
+                    "Ты НИКОГДА не сможешь удалить аккаунт.\n"
+                    "Твой прогресс сохранится навсегда.\n"
+                    "Ты можешь совершить суицид и получить +10% к силе тапа.\n\n"
+                    "/bind_soul — связать душу навечно")
+        else:
+            text = (f"💀 *ТЫ В КЛУБЕ САМОУБИЙЦ* 💀\n\n"
+                    f"🔪 Суицидов: {user['suicide_count']}\n"
+                    f"⚜️ Перерождений: {user['rebirth_count']}\n"
+                    f"⚡ Бонус к тапу: +{user['suicide_count'] * 10}%\n\n"
+                    "Твоя душа принадлежит MILLER. /suicide — сбросить прогресс и получить бонус")
+        await query.edit_message_text(text, parse_mode='Markdown')
+    
+    # ===== ТОП =====
+    elif data == "top":
+        c.execute("SELECT user_id, prestige FROM users ORDER BY prestige DESC LIMIT 10")
+        top = c.fetchall()
+        text = "👑 *ЭЛИТА MILLER* 👑\n\n"
+        for i, (uid, prestige) in enumerate(top, 1):
+            status_name, _, _ = get_status(prestige)
+            text += f"{i}. {status_name} `{uid}` — {prestige}\n"
+        await query.edit_message_text(text, parse_mode='Markdown')
+    
+    elif data == "roast_menu":
+        await query.edit_message_text("😡 *ПУБЛИЧНЫЙ ПОЗОР*\n\n/roast @username ПРИЧИНА — унизить врага при всех", parse_mode='Markdown')
+
+# ===== КОМАНДЫ =====
+async def whisper_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if len(context.args) < 2:
+        await update.message.reply_text("❓ /whisper @username ТЕКСТ")
+        return
+    
+    target = context.args[0].replace('@', '')
+    message = ' '.join(context.args[1:])
+    user_id = update.effective_user.id
+    
+    c.execute("INSERT INTO whispers (from_user, to_user, message, date) VALUES (?, ?, ?, ?)",
+              (user_id, target, message, datetime.now().isoformat()))
+    conn.commit()
+    
+    await context.bot.send_message(chat_id=target, text=f"🤫 *Анонимный шепот:*\n{message}\n\n{get_quote()}", parse_mode='Markdown')
+    await update.message.reply_text("✅ Сообщение отправлено анонимно.")
+
+async def trial_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if len(context.args) < 2:
+        await update.message.reply_text("❓ /trial @username ПРИЧИНА")
+        return
+    
+    target = context.args[0].replace('@', '')
+    reason = ' '.join(context.args[1:])
+    user_id = update.effective_user.id
+    
+    # Защита брендов
+    if any(brand in target.lower() for brand in PROTECTED_BRANDS):
+        await update.message.reply_text("❌ НЕЛЬЗЯ СУДИТЬ БРЕНДЫ. Ты будешь наказан.")
+        user = get_user(user_id)
+        update_user(user_id, 'prestige', max(0, user['prestige'] - 500))
+        return
+    
+    end_time = (datetime.now() + timedelta(hours=24)).isoformat()
+    c.execute("INSERT INTO trials (accused_id, accuser_id, reason, end_time) VALUES (?, ?, ?, ?)",
+              (target, user_id, reason, end_time))
+    conn.commit()
+    
+    await update.message.reply_text(f"⚖️ *СУД НАД {target} НАЧАТ!*\nПричина: {reason}\nГолосуй: /vote", parse_mode='Markdown')
+    await context.bot.send_message(chat_id=target, text=f"⚠️ ПРОТИВ ТЕБЯ СУД! Причина: {reason}")
+
+async def vote_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user_id = update.effective_user.id
+    c.execute("SELECT id, accused_id, votes_for, voters FROM trials WHERE status = 'active' LIMIT 1")
+    trial = c.fetchone()
+    
+    if not trial:
+        await update.message.reply_text("❌ Нет активных судов.")
+        return
+    
+    trial_id, accused_id, votes_for, voters = trial
+    
+    if str(user_id) in (voters or '').split(','):
+        await update.message.reply_text("❌ Ты уже голосовал.")
+        return
+    
+    new_votes = votes_for + 1
+    new_voters = f"{voters},{user_id}" if voters else str(user_id)
+    c.execute("UPDATE trials SET votes_for = ?, voters = ? WHERE id = ?", (new_votes, new_voters, trial_id))
+    conn.commit()
+    
+    if new_votes >= 10:
+        accused = get_user(accused_id)
+        penalty = int(accused['prestige'] * 0.5)
+        update_user(accused_id, 'prestige', max(0, accused['prestige'] - penalty))
+        c.execute("UPDATE trials SET status = 'completed' WHERE id = ?", (trial_id,))
+        conn.commit()
+        await context.bot.send_message(chat_id=accused_id, text=f"⚖️ ПРИГОВОР! Ты потерял {penalty} престижа.")
+        await update.message.reply_text(f"✅ Суд над {accused_id} завершен. Приговор исполнен.")
+    else:
+        await update.message.reply_text(f"🗳️ Голос принят. За: {new_votes}/10. До приговора: {10 - new_votes} голосов.")
+
+async def roast_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if len(context.args) < 2:
+        await update.message.reply_text("❓ /roast @username ПРИЧИНА")
+        return
+    
+    target = context.args[0].replace('@', '')
+    reason = ' '.join(context.args[1:])
+    user_id = update.effective_user.id
+    
+    await context.bot.send_message(chat_id=target, text=f"😡 {user_id} унизил тебя! Причина: {reason}")
+    await update.message.reply_text(f"🔥 Ты унизил {target} при всех! Причина: {reason}")
+
+async def bind_soul_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user_id = update.effective_user.id
+    
+    c.execute("SELECT bind_date FROM soul_bind WHERE user_id = ?", (user_id,))
+    if c.fetchone():
+        await update.message.reply_text("❌ Твоя душа уже связана с MILLER.")
+        return
+    
+    c.execute("INSERT INTO soul_bind (user_id, bind_date) VALUES (?, ?)", (user_id, datetime.now().isoformat()))
+    update_user(user_id, 'soul_bound', 1)
+    conn.commit()
+    
+    await update.message.reply_text("💀 Твоя душа принадлежит MILLER навечно. Добро пожаловать в Клуб Самоубийц.")
+
+async def suicide_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user_id = update.effective_user.id
+    
+    c.execute("SELECT bind_date FROM soul_bind WHERE user_id = ?", (user_id,))
+    if not c.fetchone():
+        await update.message.reply_text("❌ Ты не в Клубе Самоубийц. /bind_soul")
+        return
+    
+    user = get_user(user_id)
+    new_suicide_count = user['suicide_count'] + 1
+    new_tap_power = 1 + new_suicide_count
+    
+    update_user(user_id, 'prestige', 0)
+    update_user(user_id, 'tap_power', new_tap_power)
+    update_user(user_id, 'suicide_count', new_suicide_count)
+    update_user(user_id, 'rebirth_count', user['rebirth_count'] + 1)
+    c.execute("UPDATE soul_bind SET suicide_count = ?, rebirth_count = rebirth_count + 1 WHERE user_id = ?", (new_suicide_count, user_id))
+    conn.commit()
+    
+    await update.message.reply_text(f"💀 СУИЦИД УСПЕШЕН! Престиж сброшен. Сила тапа увеличена до {new_tap_power}.\nТы воскреснешь через 24 часа.")
+    
+    # Бан на 24 часа
+    try:
+        await context.bot.ban_chat_member(chat_id=user_id, user_id=user_id, until_date=datetime.now() + timedelta(hours=24))
+    except:
+        pass
+
+# ========== ФЛАСК ДЛЯ RENDER ==========
+app = Flask(__name__)
+
+@app.route('/')
+def home():
+    return "MILLER HELL — работает"
+
+def setup_bot():
+    application = Application.builder().token(TOKEN).build()
+    application.add_handler(CommandHandler("start", start))
+    application.add_handler(CommandHandler("whisper", whisper_command))
+    application.add_handler(CommandHandler("trial", trial_command))
+    application.add_handler(CommandHandler("vote", vote_command))
+    application.add_handler(CommandHandler("roast", roast_command))
+    application.add_handler(CommandHandler("bind_soul", bind_soul_command))
+    application.add_handler(CommandHandler("suicide", suicide_command))
+    application.add_handler(CallbackQueryHandler(button_handler))
+    return application
+
+if __name__ == '__main__':
+    from threading import Thread
+    bot_app = setup_bot()
+    
+    def run_polling():
+        bot_app.run_polling()
+    
+    Thread(target=run_polling, daemon=True).start()
+    
+    port = int(os.environ.get('PORT', 8080))
+    app.run(host='0.0.0.0', port=port)
